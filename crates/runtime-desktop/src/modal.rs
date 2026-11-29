@@ -366,14 +366,7 @@ type CxNewFieldFn =
 type EntityMapGetFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> *mut c_void;
 type TextGetFn =
    unsafe extern "C" fn(*mut SharedString, *const c_void, *const c_void) -> *mut SharedString;
-/// `Arc<str>` layout for `Arc::drop_slow`: data pointer then payload length.
-#[repr(C)]
-struct RawArcStr {
-   ptr: *const u8,
-   len: usize,
-}
-
-type ArcDropSlowFn = unsafe extern "C" fn(*mut RawArcStr);
+type ArcDropSlowFn = unsafe extern "C" fn(*mut *const u8);
 type TextInputNewFn =
    unsafe extern "C" fn(*mut RawTextInput, *const RawEntity) -> *mut RawTextInput;
 type TextInputIntoAnyFn =
@@ -859,9 +852,6 @@ struct PageFieldState {
    entity: RawEntity,
    seen:   String,
    refill: bool,
-   /// The value written into the field's pending slot, kept until the field
-   /// displays it so the first read can tell the write from a user edit.
-   written: Option<String>,
 }
 
 /// Page text boxes by section id, kept while Discord runs.
@@ -877,71 +867,6 @@ pub fn refill_page_fields() {
       .values_mut()
    {
       field.refill = true;
-   }
-}
-
-/// Ensures page field `id` has an entity, returning it.
-fn ensure_page_field(
-   app: *mut c_void,
-   window: *mut c_void,
-   id: &str,
-   multiline: bool,
-) -> Option<RawEntity> {
-   let existing = PAGE_FIELDS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get(id)
-      .map(|field| field.entity);
-   if let Some(entity) = existing {
-      return Some(entity);
-   }
-   // SAFETY: called from a GPUI callback with live `app` and `window`.
-   let entity = unsafe { new_field_entity(app, window, multiline, "") }?;
-   {
-      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-      fields.entry(id.to_owned()).or_insert(PageFieldState {
-         entity,
-         seen: String::new(),
-         refill: true,
-         written: None,
-      });
-   }
-   Some(entity)
-}
-
-/// Writes every page field's `initial` value before the page opens.
-pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
-   if app.is_null() || window.is_null() {
-      return;
-   }
-   let Some(tf) = FIELD_SYM.get() else {
-      log::warn!("desktop modal: field symbols unavailable; plugin page fields stay empty");
-      return;
-   };
-   for section in &spec.sections {
-      let ModalSection::Field {
-         id,
-         initial,
-         multiline,
-         ..
-      } = section
-      else {
-         continue;
-      };
-      let Some(entity) = ensure_page_field(app, window, id, *multiline) else {
-         continue;
-      };
-      // SAFETY: a GPUI callback on the main thread, outside any render, with
-      // live `app` and `window`.
-      let field = unsafe { field_ptr(app, &entity) };
-      // SAFETY: `field` is the live `FieldState` behind `entity`.
-      if unsafe { write_field_pending(tf, field, initial) } {
-         let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-         if let Some(field) = fields.get_mut(id) {
-            field.refill = false;
-            field.written = Some(initial.to_owned());
-         }
-      }
    }
 }
 
@@ -2140,36 +2065,19 @@ unsafe fn write_field_pending(tf: &TextFieldSymbols, field: *mut c_void, text: &
 }
 
 /// Drops a heap-backed `SharedString` read out of a field slot.
-#[expect(
-   clippy::needless_pass_by_value,
-   reason = "consuming `ss` prevents use after its heap payload is released"
-)]
-unsafe fn release_shared_string(tf: &TextFieldSymbols, ss: SharedString) {
+unsafe fn release_shared_string(tf: &TextFieldSymbols, mut ss: SharedString) {
    if ss.tag != SharedString::ARC || ss.ptr.is_null() {
-      return;
-   }
-   if ss.ptr as usize % std::mem::align_of::<AtomicUsize>() != 0 {
-      log::warn!("desktop modal: misaligned Arc header, skipping release");
       return;
    }
    #[expect(clippy::cast_ptr_alignment, reason = "an `Arc` header is word aligned")]
    // SAFETY: a heap `SharedString`'s `ptr` is its `ArcInner`, whose first word
-   // is the strong count, and the alignment check above established it.
+   // is the strong count.
    let strong = unsafe { &*ss.ptr.cast::<AtomicUsize>() };
    if strong.fetch_sub(1, Ordering::Release) == 1 {
       std::sync::atomic::fence(Ordering::Acquire);
-      // `Arc<str>` is `ArcInner<str>` pointer then payload length; `SharedString`
-      // stores the same `ptr`/`len` pair after its tag, but `arc_drop_slow`
-      // takes `&mut Arc<str>`, so pass a contiguous `RawArcStr`.
-      let mut arc = RawArcStr {
-         ptr: ss.ptr,
-         len: ss.len,
-      };
-      // SAFETY: `fetch_sub` dropped the last strong reference and the acquire
-      // fence pairs with other releases; `arc_drop_slow` is `Arc<str>::drop_slow`,
-      // `arc` holds a live `Arc<str>` layout for this final drop, and
-      // `arc_drop_slow` frees the allocation exactly once.
-      unsafe { (tf.arc_drop_slow)(&raw mut arc) };
+      // SAFETY: the last strong count is gone, and `ptr` then `len` is the
+      // `Arc<str>` that `Arc::drop_slow` takes.
+      unsafe { (tf.arc_drop_slow)(&raw mut ss.ptr) };
    }
 }
 
@@ -2845,119 +2753,59 @@ unsafe fn page_field(
       on_change,
    } = *spec;
    let tf = FIELD_SYM.get()?;
-
-   ensure_page_field(app, window, id, multiline)?;
-
-   let (entity, refill) = {
-      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-      let field = fields.get_mut(id)?;
-      let refill = field.refill;
-      if refill {
-         field.refill = false;
-      }
-      let entity = field.entity;
-      drop(fields);
-      (entity, refill)
-   };
-
-   if refill {
-      // SAFETY: `app` is live and the field's entity is not leased mid-render.
-      let field = unsafe { field_ptr(app, &entity) };
-      // SAFETY: `field` is the live `FieldState` behind `entity`.
-      let written = unsafe { write_field_pending(tf, field, initial) };
-      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-      if let Some(field) = fields.get_mut(id) {
-         if written {
-            field.written = Some(initial.to_owned());
-         } else {
-            field.refill = true;
-         }
-      }
-      drop(fields);
-      // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
-      // app, and `multiline` matches the field's section shape.
-      return Some(unsafe { page_text_input(tf, entity, multiline) });
+   let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+   if !fields.contains_key(id) {
+      // SAFETY: as this function's.
+      let entity = unsafe { new_field_entity(app, window, multiline, "") }?;
+      fields.insert(id.to_owned(), PageFieldState {
+         entity,
+         seen: String::new(),
+         refill: true,
+      });
    }
-
-   // SAFETY: `app` is live and `entity` is mapped in its entity map.
-   let field = unsafe { field_ptr(app, &entity) };
-   // SAFETY: `field` is the live `FieldState` behind `entity`, if any.
-   if unsafe { field_has_pending(tf, field) } {
-      // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
-      // app, and `multiline` matches the field's section shape.
-      return Some(unsafe { page_text_input(tf, entity, multiline) });
+   let field = fields.get_mut(id)?;
+   // SAFETY: `app` is live and the field's entity is not leased mid-render.
+   let state = unsafe { field_ptr(app, &field.entity) };
+   // SAFETY: `state` is the live `FieldState` behind the entity, or rejected.
+   if field.refill && unsafe { write_field_pending(tf, state, initial) } {
+      initial.clone_into(&mut field.seen);
+      field.refill = false;
    }
-
-   // SAFETY: as above.
-   let Some(text) = (unsafe { read_field_text(app, &entity) }) else {
-      log::warn!("page field {id}: native text read failed");
-      // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
-      // app, and `multiline` matches the field's section shape.
-      return Some(unsafe { page_text_input(tf, entity, multiline) });
-   };
-
-   let changed = {
-      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(field) = fields.get_mut(id) else {
-         // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
-         // app, and `multiline` matches the field's section shape.
-         return Some(unsafe { page_text_input(tf, entity, multiline) });
-      };
-      let changed = if let Some(written) = field.written.take() {
-         let changed = text != written;
-         field.seen.clone_from(&text);
-         changed
-      } else {
-         let changed = text != field.seen;
-         if changed {
-            field.seen.clone_from(&text);
-         }
-         changed
-      };
-      drop(fields);
-      changed
-   };
-
-   if changed {
+   // SAFETY: as above. Until the field applies its pending value it still
+   // holds the old text.
+   let text = (!unsafe { field_has_pending(tf, state) })
+      .then(|| unsafe { read_field_text(app, &field.entity) })
+      .flatten();
+   if let Some(text) = text
+      && text != field.seen
+   {
+      field.seen.clone_from(&text);
       let on_change = Arc::clone(on_change);
       std::thread::spawn(move || on_change(text));
    }
-
-   // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI app,
-   // and `multiline` matches the field's section shape.
-   Some(unsafe { page_text_input(tf, entity, multiline) })
-}
-
-unsafe fn page_text_input(
-   tf: &TextFieldSymbols,
-   entity: RawEntity,
-   multiline: bool,
-) -> RawAnyElement {
-   let mut any = MaybeUninit::<RawAnyElement>::uninit();
-   if multiline {
-      let mut ta = RawTextArea::zeroed();
-      // SAFETY: `entity` is a live handle and `ta` is a zeroed local the
-      // constructor writes an initialised `RawTextArea` into.
-      unsafe { (tf.text_area_new)(&raw mut ta, &raw const entity) };
-      if let Some(rows) = tf.layout.text_area_rows {
-         ta.put(rows, [1u8, SETTING_ROWS]);
-         ta.put(rows + 2, [1u8, SETTING_ROWS]);
+   let entity = field.entity;
+   drop(fields);
+   // SAFETY: builds a hosted `TextInput`, or a `TextArea` of
+   // [`SETTING_ROWS`] rows, from `&Entity<FieldState>` in a buffer that fits
+   // it, and moves it into an `AnyElement`.
+   let element = unsafe {
+      let mut any = MaybeUninit::<RawAnyElement>::uninit();
+      if multiline {
+         let mut ta = RawTextArea::zeroed();
+         (tf.text_area_new)(&raw mut ta, &raw const entity);
+         if let Some(rows) = tf.layout.text_area_rows {
+            ta.put(rows, [1u8, SETTING_ROWS]);
+            ta.put(rows + 2, [1u8, SETTING_ROWS]);
+         }
+         (tf.text_area_into_any)(any.as_mut_ptr(), &raw mut ta);
+      } else {
+         let mut ti = RawTextInput::zeroed();
+         (tf.text_input_new)(&raw mut ti, &raw const entity);
+         (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
       }
-      // SAFETY: constructor initialized `ta`; `text_area_into_any` initializes
-      // all of `any` before it is read.
-      unsafe { (tf.text_area_into_any)(any.as_mut_ptr(), &raw mut ta) };
-   } else {
-      let mut ti = RawTextInput::zeroed();
-      // SAFETY: `entity` is a live handle and `ti` is a zeroed local the
-      // constructor writes an initialised `RawTextInput` into.
-      unsafe { (tf.text_input_new)(&raw mut ti, &raw const entity) };
-      // SAFETY: constructor initialized `ti`; `text_input_into_any` initializes
-      // all of `any` before it is read.
-      unsafe { (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti) };
-   }
-   // SAFETY: the matching `*_into_any` call initialized all of `any` before it
-   // is read; whichever branch ran wrote a `RawAnyElement`.
-   unsafe { any.assume_init() }
+      any.assume_init()
+   };
+   Some(element)
 }
 
 #[expect(
